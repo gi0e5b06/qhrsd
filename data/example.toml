@@ -1,0 +1,31 @@
+# QToml example document for the test suite
+title = "QToml Example"
+
+owner.name = "Lise Desnoix"
+owner.dob = 1979-05-27T07:32:00-07:00
+
+database.enabled = true
+database.ports = [ 8000, 8001, 8002 ]
+database.limits.max = 5000
+database.temp_targets = { cpu = 79.5, case = 72.0 }
+
+[servers]
+
+[servers.alpha]
+ip = "10.0.0.1"
+role = "frontend"
+
+[servers.beta]
+ip = "10.0.0.2"
+role = "backend"
+
+[[products]]
+name = "Hammer"
+sku = 738594937
+
+[[products]]
+
+[[products]]
+name = "Nail"
+sku = 284758393
+color = "gray"
