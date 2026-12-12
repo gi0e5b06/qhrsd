@@ -185,8 +185,19 @@ class Q_JSON_EXPORT QJsonValue
 class Q_JSON_EXPORT QJsonValueRef
 {
   public:
+    // Nested ref into a container slot (QJsonValueRef::operator[]).
     QJsonValueRef(osange::hrsd::QHrsdContainer* container, qsizetype index) :
           m_container(container), m_index(index)
+    {
+    }
+    // Owner-bound refs, as in Qt 6: a write detaches the owner first, so
+    // copies taken after the ref was made are never modified.
+    QJsonValueRef(QJsonArray* array, qsizetype index) :
+          m_array(array), m_index(index)
+    {
+    }
+    QJsonValueRef(QJsonObject* object, qsizetype index) :
+          m_object(object), m_index(index)
     {
     }
 
@@ -256,7 +267,12 @@ class Q_JSON_EXPORT QJsonValueRef
     bool operator!=(const QJsonValue& other) const;
 
   private:
+    const osange::hrsd::QHrsdContainer* readContainer() const;
+    osange::hrsd::QHrsdContainer*       writableContainer() const;
+
     osange::hrsd::QHrsdContainer* m_container = nullptr;
+    QJsonArray*                   m_array     = nullptr;
+    QJsonObject*                  m_object    = nullptr;
     qsizetype                     m_index     = 0;
 };
 

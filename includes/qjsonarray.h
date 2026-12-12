@@ -99,7 +99,7 @@ class Q_JSON_EXPORT QJsonArray
 
         QJsonValueRef operator*() const
         {
-            return QJsonValueRef(m_array->d.data(), m_index);
+            return QJsonValueRef(m_array, m_index);
         }
         iterator& operator++()
         {

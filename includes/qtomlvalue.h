@@ -66,6 +66,14 @@ class Q_TOML_EXPORT QTomlValue
     QTomlValue(double real);
     QTomlValue(const QString& string);
     QTomlValue(const char16_t* string);
+#ifndef QT_NO_CAST_FROM_ASCII
+    // UTF-8 text (without it, a narrow literal would convert to bool)
+    QTomlValue(const char* string) : QTomlValue(QString::fromUtf8(string))
+    {
+    }
+#endif
+    // avoid implicit conversions from pointers to bool
+    QTomlValue(const void*) = delete;
     QTomlValue(const QTomlArray& array);
     QTomlValue(const QTomlObject& table);
 

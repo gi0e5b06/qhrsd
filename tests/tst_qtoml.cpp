@@ -2,12 +2,12 @@
 // Author: gi0e5b06, lab.osange.com, 2026
 // Repository: https://github.com/gi0e5b06/qhrsd/
 
+#include "qjsonobject.h"
+#include "qjsonvalue.h"
 #include "qtomlarray.h"
 #include "qtomldocument.h"
 #include "qtomlobject.h"
 #include "qtomlwriter_p.h"
-#include "qjsonobject.h"
-#include "qjsonvalue.h"
 
 #include "../tools/convert/tomljsonconvert.h"
 #include "../tools/tomlcheck/tomlcheck.h"
@@ -20,11 +20,13 @@
 #include <QtCore/qregularexpression.h>
 #include <QtCore/qstring.h>
 #include <QtCore/qtemporarydir.h>
+#include <QtCore/qtimezone.h>
 #include <QtCore/qurl.h>
 #include <QtCore/quuid.h>
 
 #include <cmath>
 #include <cstdio>
+#include <iterator>
 #include <limits>
 
 namespace oj = osange::json;
@@ -2383,6 +2385,77 @@ loc = 1979-05-27T07:32:00
     // comparison here (intended)
 }
 
+// Regressions found by the December 2026 audit (Obsidian QToml/Audit).
+static void testAuditFixes()
+{
+    // PAR-02: a key path is capped like value nesting
+    QString header = u"[a"_s;
+    for(int i = 0; i < 1000; ++i)
+        header += u".a"_s;
+    header += u"]\n"_s;
+    CHECK(parseError(header).error == QTomlParseError::DeepNesting);
+    // PAR-03: the extra quotes of a literal string are its own quote
+    CHECK(parseOk(u"a = '''x\r\ny''''\n"_s).object().value(u"a").toString()
+          == u"x\ny'"_s);
+    // PAR-08: 63-digit binary literals, zero-padded prefixed integers
+    CHECK(parseOk(u"a = 0b"_s + QString(63, u'1') + u"\n"_s)
+                  .object()
+                  .value(u"a")
+                  .toInteger()
+          == std::numeric_limits<qint64>::max());
+    CHECK(parseOk(u"a = 0x000000000000000000000000000000000001\n"_s)
+                  .object()
+                  .value(u"a")
+                  .toInteger()
+          == 1);
+    // PAR-09: \x escapes cover U+0080..U+009F
+    CHECK(parseOk(u"a = \"\\x85\"\n"_s).object().value(u"a").toString()
+          == QString(QChar(0x85)));
+    // PAR-10: a duplicate key is reported at the key
+    CHECK(parseError(u"a = 1\nb = 2\na = 3\n"_s).offset == 12);
+    // PAR-06 / PAR-13: floats keep their type and sign
+    CHECK(QTomlValue(-0.0).toToml() == u"-0.0"_s);
+    CHECK(QTomlValue(1e20).toToml() == u"1e+20"_s);
+    CHECK(QTomlValue(100.0).toToml() == u"100.0"_s);
+    // COR-09: Undefined members and elements are absent from the output
+    QTomlObject table;
+    table.insert(u"keep", QTomlValue(1));
+    table.insert(u"gone", QTomlValue());
+    QTomlArray array
+            = parseOk(u"a = [1, 2]\n"_s).object().value(u"a").toArray();
+    array.insert(1, QTomlValue());
+    table.insert(u"arr", array);
+    CHECK(QTomlDocument(table).toToml() == u"keep = 1\narr = [1, 2]\n"_s);
+    // COR-08 / COR-11: a += a terminates, out-of-range reads are Undefined
+    QTomlArray twice = array;
+    twice += twice;
+    CHECK(twice.size() == 6);
+    CHECK(array.at(99).isUndefined());
+    // COR-07: milliseconds and offsets count in date equality
+    CHECK(!(QTomlValue::fromToml(u"1979-05-27T07:32:00Z")
+            == QTomlValue::fromToml(u"1979-05-27T07:32:00.999+05:00")));
+    // COR-14: a named zone keeps its offset, an invalid date is Undefined
+    const QDateTime paris(QDate(2024, 6, 1), QTime(12, 0),
+                          QTimeZone("Europe/Paris"));
+    CHECK(QTomlValue::fromOffsetDateTime(paris).rawText()
+          == u"2024-06-01T12:00:00.000+02:00"_s);
+    CHECK(QTomlValue::fromDate(QDate()).isUndefined());
+    // API-04 / API-07: narrow literals are strings, raw() never injects
+    CHECK(QTomlValue("abc").isString());
+    CHECK(QTomlValue::raw(QTomlValue::Integer, u"1"_s).isUndefined());
+    CHECK(QTomlValue::raw(QTomlValue::LocalDate, u"2024-01-01\n[x]"_s)
+                  .isUndefined());
+    // API-05 / API-06: a temporary range and reverse iteration stay valid
+    int keys = 0;
+    for(auto [key, value]:
+        parseOk(u"a = 1\nb = 2\n"_s).object().asKeyValueRange())
+        keys += int(key.size());
+    CHECK(keys == 2);
+    const QTomlArray three
+            = parseOk(u"a = [1, 2, 3]\n"_s).object().value(u"a").toArray();
+    CHECK((*std::make_reverse_iterator(three.cend())).toInteger() == 3);
+}
+
 int main(int argc, char* argv[])
 {
     QCoreApplication app(argc, argv);
@@ -2409,6 +2482,7 @@ int main(int argc, char* argv[])
     testTomlFmt();
     testTomlCheck();
     testTomlValidate();
+    testAuditFixes();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

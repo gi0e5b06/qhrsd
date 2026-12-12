@@ -124,9 +124,9 @@ QJsonValueRef QJsonObject::operator[](QStringView key)
     {
         d->appendRaw(QJsonValue::String, key.toString().toUtf8());
         pos = d->jsonAppendValue(QJsonValue(QJsonValue::Null));
-        return QJsonValueRef(d.data(), pos);
+        return QJsonValueRef(this, pos);
     }
-    return QJsonValueRef(d.data(), pos + 1);
+    return QJsonValueRef(this, pos + 1);
 }
 
 QJsonValueRef QJsonObject::operator[](const QString& key)
@@ -240,18 +240,8 @@ bool QJsonObject::operator==(const QJsonObject& other) const
 {
     if(d == other.d)
         return true;
-    const qsizetype count = size();
-    if(count != other.size())
-        return false;
-    // Insertion order is significant (Qt compares sorted maps).
-    for(qsizetype i = 0; i < count; ++i)
-    {
-        if(keyAt(i) != other.keyAt(i))
-            return false;
-        if(!(valueAt(i) == other.valueAt(i)))
-            return false;
-    }
-    return true;
+    // Key order is irrelevant, as in Qt (which compares sorted maps).
+    return valueEquals(QJsonValue(*this), QJsonValue(other));
 }
 
 QByteArray QJsonObject::toJson(QJsonDocument::JsonFormat format,

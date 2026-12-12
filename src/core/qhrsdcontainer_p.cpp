@@ -25,7 +25,37 @@ static constexpr quint64 MaxByteData = 0xFFFF'FFFFull;
 
 static_assert(sizeof(QHrsdContainer::Element) == 12);
 
-QHrsdContainer::~QHrsdContainer() = default;
+// Iterative teardown: children whose last owner is this container are
+// dismantled from an explicit stack, so a deeply nested tree never
+// recurses once per level.
+QHrsdContainer::~QHrsdContainer()
+{
+    std::vector<QHrsdContainer*> orphans;
+    releaseChildren(orphans);
+    while(!orphans.empty())
+    {
+        QHrsdContainer* orphan = orphans.back();
+        orphans.pop_back();
+        orphan->releaseChildren(orphans);
+        delete orphan;  // childless now: its destructor does not recurse
+    }
+}
+
+void QHrsdContainer::releaseChildren(std::vector<QHrsdContainer*>& orphans)
+{
+    // A child list still shared with another container keeps its
+    // children alive: dropping our reference to the list is enough.
+    if(m_children.isDetached())
+    {
+        for(QExplicitlySharedDataPointer<QHrsdContainer>& child: m_children)
+        {
+            QHrsdContainer* raw = child.take();
+            if(raw != nullptr && !raw->ref.deref())
+                orphans.push_back(raw);
+        }
+    }
+    m_children.clear();
+}
 
 QHrsdContainer::Element
         QHrsdContainer::appendRaw(quint8 tag, const char* bytes, quint32 len)
@@ -36,14 +66,17 @@ QHrsdContainer::Element
     element.t  = tag;
     m_elements.push_back(element);
     ++QTomlParseStats::elements;
-    dropKeyIndex();
+    indexAppended(size() - 1);
     return element;
 }
 
 qsizetype QHrsdContainer::appendBytes(const char* bytes, quint32 len)
 {
     const quint64 offset = quint64(m_byteData.size());
-    Q_ASSERT(offset + len <= MaxByteData);
+    // Hard layout limit (32-bit offsets): fail like an oversized Qt
+    // container rather than truncate the offset silently.
+    if(offset + len > MaxByteData)
+        qBadAlloc();
     m_byteData.append(bytes, qsizetype(len));
     QTomlParseStats::bytes += len;
     return qsizetype(offset);
@@ -58,10 +91,54 @@ QHrsdContainer::Element
     m_children.append(QExplicitlySharedDataPointer<QHrsdContainer>(
             const_cast<QHrsdContainer*>(child)));
     m_elements.push_back(element);
-    dropKeyIndex();
+    indexAppended(size() - 1);
     ++QTomlParseStats::children;
     ++QTomlParseStats::elements;
     return element;
+}
+
+void QHrsdContainer::indexAppended(qsizetype pos)
+{
+    if(!m_keyIndexBuilt || (pos & 1) != 0)
+        return;
+    const Element& key = m_elements[size_t(pos)];
+    if(key.type() != Tag::String)  // not an object layout
+    {
+        dropKeyIndex();
+        return;
+    }
+    const QByteArrayView bytes = rawView(key);
+    if(m_keyIndex.constFind(bytes) == m_keyIndex.cend())
+        m_keyIndex.insert(QByteArray(bytes), pos);
+}
+
+void QHrsdContainer::unindexKeys(qsizetype pos, qsizetype count)
+{
+    if(!m_keyIndexBuilt)
+        return;
+    for(qsizetype p = pos + (pos & 1); p < pos + count; p += 2)
+    {
+        const Element& key = m_elements[size_t(p)];
+        if(key.type() != Tag::String)
+        {
+            dropKeyIndex();
+            return;
+        }
+        // Only the entry of this very slot goes: an earlier occurrence of
+        // the same key keeps its own position.
+        const auto it = m_keyIndex.constFind(rawView(key));
+        if(it != m_keyIndex.cend() && it.value() == p)
+            m_keyIndex.erase(it);
+    }
+}
+
+QHrsdContainer* QHrsdContainer::sliceOf(const Element& element) const
+{
+    auto* slice              = new QHrsdContainer;
+    slice->m_origin          = m_origin;
+    const QByteArrayView raw = rawView(element);
+    slice->appendRaw(element.type(), raw.data(), quint32(raw.size()));
+    return slice;
 }
 
 // The side cache is keyed by the element's position (not by the 32-bit
@@ -254,11 +331,20 @@ QDateTime QHrsdContainer::toDateTime(const Element& element) const
             }
         }
     }
-    QDateTime moment
-            = QDateTime::fromString(text, u"yyyy-MM-ddTHH:mm:ss.zzz");
-    if(!moment.isValid())  // TOML allows no fractional seconds
-        moment = QDateTime::fromString(text, u"yyyy-MM-ddTHH:mm:ss");
-    moment.setTimeZone(zone);
+    // Date and time are read apart and combined in the target zone:
+    // reading them as local time first shifts a moment that falls in a
+    // local DST gap.
+    QDateTime moment;
+    if(text.size() >= 19)
+    {
+        const QStringView view(text);
+        const QDate date = QDate::fromString(view.first(10), u"yyyy-MM-dd");
+        const QStringView clock = view.sliced(11);
+        QTime             time  = QTime::fromString(clock, u"HH:mm:ss.zzz");
+        if(!time.isValid())  // TOML allows no fractional seconds
+            time = QTime::fromString(clock, u"HH:mm:ss");
+        moment = QDateTime(date, time, zone);
+    }
     // Same exclusivity rule as toString(): cache only when the container
     // has a single owner.
     if(isExclusive())

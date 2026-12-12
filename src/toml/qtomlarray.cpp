@@ -47,7 +47,8 @@ hrsd::QHrsdContainer& QTomlArray::writableContainer()
 
 QTomlValue QTomlArray::at(qsizetype index) const
 {
-    Q_ASSERT(index >= 0 && index < size());
+    if(index < 0 || index >= size())  // Undefined, like QJsonArray::at
+        return QTomlValue();
     return container()->tomlValueFromElement(index);
 }
 
@@ -159,7 +160,9 @@ void QTomlArray::removeLast()
 
 QTomlArray& QTomlArray::operator+=(const QTomlArray& other)
 {
-    for(qsizetype i = 0; i < other.size(); ++i)
+    // Size read once: other may be this very array (a += a).
+    const qsizetype count = other.size();
+    for(qsizetype i = 0; i < count; ++i)
         append(other.at(i));
     return *this;
 }
@@ -205,15 +208,16 @@ QTomlArray::iterator& QTomlArray::iterator::operator=(const iterator& other)
     return *this;
 }
 
+// A fresh ref, never an assignment through m_ref: QTomlValueRef's
+// operator= writes the value into the container.
 QTomlValueRef QTomlArray::iterator::operator*() const
 {
-    m_ref = QTomlValueRef(m_array, m_index);
-    return m_ref;
+    return QTomlValueRef(m_array, m_index);
 }
 
 QTomlValueRef* QTomlArray::iterator::operator->() const
 {
-    operator*();
+    m_ref.rebind(QTomlValueRef(m_array, m_index));
     return &m_ref;
 }
 
@@ -307,15 +311,15 @@ QTomlArray::const_iterator::const_iterator(const iterator& it) :
 {
 }
 
-const QTomlValue& QTomlArray::const_iterator::operator*() const
+QTomlValue QTomlArray::const_iterator::operator*() const
 {
-    m_value = m_array->at(m_index);
-    return m_value;
+    return m_array->at(m_index);
 }
 
 const QTomlValue* QTomlArray::const_iterator::operator->() const
 {
-    return &operator*();
+    m_value = m_array->at(m_index);  // valid until the next operator->
+    return &m_value;
 }
 
 QTomlValue QTomlArray::const_iterator::operator[](qsizetype j) const

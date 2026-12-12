@@ -655,6 +655,59 @@ static void testThreading()
     CHECK(document.toJson(ojson::QJsonDocument::Compact) == compact);
 }
 
+// Regressions found by the December 2026 audit (Obsidian QToml/Audit).
+static void testAuditFixes()
+{
+    // COR-05: writes through refs never reach copies
+    const ojson::QJsonDocument doc
+            = ojson::QJsonDocument::fromJson(R"({"x":{"y":1},"k":0})");
+    ojson::QJsonObject root = doc.object();
+    root[u"x"_s][u"y"_s]    = 2;
+    CHECK_EQ(doc.object().value(u"x"_s).toObject().value(u"y"_s).toInteger(),
+             1);
+    CHECK_EQ(root.value(u"x"_s).toObject().value(u"y"_s).toInteger(), 2);
+    ojson::QJsonObject       copied = doc.object();
+    ojson::QJsonValueRef     ref    = copied[u"k"_s];
+    const ojson::QJsonObject other  = copied;
+    ref                             = 5;
+    CHECK_EQ(other.value(u"k"_s).toInteger(), 0);
+    CHECK_EQ(copied.value(u"k"_s).toInteger(), 5);
+    // COR-10: QJsonValue(Type) builds the empty value of that type
+    ojson::QJsonObject empty;
+    empty.insert(u"s"_s, ojson::QJsonValue(ojson::QJsonValue::String));
+    empty.insert(u"a"_s, ojson::QJsonValue(ojson::QJsonValue::Array));
+    CHECK(ojson::QJsonDocument(empty).toJson(ojson::QJsonDocument::Compact)
+          == R"({"a":[],"s":""})");
+    // COR-11: out-of-range reads give Undefined
+    CHECK(ojson::QJsonArray().first().isUndefined());
+    CHECK(ojson::QJsonDocument::fromJson("[1]").array().at(5).isUndefined());
+    // COR-15: key order does not matter to equality, as in Qt
+    CHECK(ojson::QJsonDocument::fromJson(R"({"a":1,"b":2})")
+          == ojson::QJsonDocument::fromJson(R"({"b":2,"a":1})"));
+    // COR-03 / COR-04: a duplicate past the small-table threshold, and a
+    // wide object read in linear time (seconds before the fix)
+    const ojson::QJsonObject dup
+            = ojson::QJsonDocument::fromJson(
+                      R"({"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,)"
+                      R"("k7":7,"k8":8,"a":1,"a":2})")
+                      .object();
+    CHECK_EQ(dup.size(), 9);
+    CHECK_EQ(dup.value(u"a"_s).toInteger(), 2);
+    QByteArray wide = "{";
+    for(int i = 0; i < 20000; ++i)
+        wide += (i ? ",\"k" : "\"k") + QByteArray::number(i)
+                + "\":" + QByteArray::number(i);
+    wide += "}";
+    CHECK_EQ(ojson::QJsonDocument::fromJson(wide).object().size(), 20000);
+    // API-05: a temporary object is captured by its range
+    int values = 0;
+    for(auto value: ojson::QJsonDocument::fromJson(R"({"a":1,"b":2})")
+                            .object()
+                            .asKeyValueRange())
+        values += value.isUndefined() ? 0 : 1;
+    CHECK_EQ(values, 2);
+}
+
 int main()
 {
     testScalars();
@@ -667,6 +720,7 @@ int main()
     testEquality();
     testAgainstQt();
     testThreading();
+    testAuditFixes();
     std::printf("tst_qjson: %d checks, %d failures\n", s_checks, s_failures);
     return s_failures == 0 ? 0 : 1;
 }

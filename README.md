@@ -7,7 +7,7 @@ tools built on top. Qt only, no other dependency.
 
 ## Contents
 
-    qtoml/
+    qhrsd/
     ├── includes/        *Public API*
     │   ├── qtomldocument.h    QTomlDocument: fromToml, fromUtf8, toUtf8,
     │   │                      toVariant/fromVariant
@@ -31,7 +31,7 @@ tools built on top. Qt only, no other dependency.
 
 ## Building
 
-    cmake -S qtoml -B build
+    cmake -S qhrsd -B build
     cmake --build build
 
 ## Installing

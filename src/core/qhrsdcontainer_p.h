@@ -156,9 +156,11 @@ class QHrsdContainer : public QSharedData
     // implicit-sharing contract: distinct instances and read-only
     // copies are safe without synchronization; a copy that must cache
     // again detaches first (refcount back to 1).
+    // A count of 0 is exclusive too: the container is still being built
+    // by a reader and has not been published to any owner yet.
     bool isExclusive() const
     {
-        return ref.loadRelaxed() == 1;
+        return ref.loadRelaxed() <= 1;
     }
 
     // ---- origin --------------------------------------------------------
@@ -236,6 +238,10 @@ class QHrsdContainer : public QSharedData
     // Builds m_keyIndex from the raw key bytes (owned copies).
     void buildKeyIndex() const;
 
+    // Fresh one-element container holding a copy of a string or date
+    // slice: a materialized value never pins this container's buffers.
+    QHrsdContainer* sliceOf(const Element& element) const;
+
     qsizetype size() const
     {
         return qsizetype(m_elements.size());
@@ -255,6 +261,19 @@ class QHrsdContainer : public QSharedData
         Q_ASSERT(element.type() == Tag::Array
                  || element.type() == Tag::Object);
         return m_children[element.w0].constData();
+    }
+    // Writable child of the Array/Object element at index: a child still
+    // shared with another container is deep-copied first (copy-on-write
+    // one level down). This container must itself be writable.
+    QHrsdContainer* writableChildAt(qsizetype index)
+    {
+        const Element& element = m_elements[size_t(index)];
+        Q_ASSERT(element.type() == Tag::Array
+                 || element.type() == Tag::Object);
+        QExplicitlySharedDataPointer<QHrsdContainer>& child
+                = m_children[element.w0];
+        child.detach();
+        return child.data();
     }
 
     // ---- value-handle bridges (defined in the APIs' own .cpp files) ----
@@ -290,6 +309,8 @@ class QHrsdContainer : public QSharedData
         m_elements[size_t(pos)] = element;
         if(pos < qsizetype(m_side.size()))
             m_side[size_t(pos)] = QHrsdCacheEntry();
+        if((pos & 1) == 0)  // a key slot changed
+            dropKeyIndex();
     }
     void insertElementAt(qsizetype pos, const Element& element)
     {
@@ -303,6 +324,11 @@ class QHrsdContainer : public QSharedData
     }
     void removeElementsAt(qsizetype pos, qsizetype count)
     {
+        // A tail removal shifts nothing: only its own keys leave the
+        // index (the JSON reader drops duplicate pairs this way).
+        const bool tail = pos + count == size();
+        if(tail)
+            unindexKeys(pos, count);
         m_elements.erase(m_elements.begin() + ptrdiff_t(pos),
                          m_elements.begin() + ptrdiff_t(pos + count));
         // Drop the side entries of the removed slots and shift the ones
@@ -316,8 +342,8 @@ class QHrsdContainer : public QSharedData
             m_side.erase(m_side.begin() + ptrdiff_t(pos),
                          m_side.begin() + ptrdiff_t(pos + last));
         }
-        m_keyIndex.clear();
-        m_keyIndexBuilt = false;
+        if(!tail)
+            dropKeyIndex();
     }
     // Replaces the raw bytes of the element at index (type unchanged);
     // the old bytes stay in byteData as garbage (used on fresh slots).
@@ -333,8 +359,10 @@ class QHrsdContainer : public QSharedData
         m_keyIndex.clear();
         m_keyIndexBuilt = false;
     }
-    // Growth only shifts future positions: the side cache stays valid,
-    // but the built key index would miss the new keys.
+    // Growth keeps a built key index current (a key appended at an even
+    // position is indexed, first occurrence wins), so building a large
+    // table stays linear.
+    void indexAppended(qsizetype pos);
     void dropKeyIndex()
     {
         if(m_keyIndexBuilt)
@@ -373,6 +401,8 @@ class QHrsdContainer : public QSharedData
 
   private:
     qsizetype appendBytes(const char* bytes, quint32 len);
+    void      unindexKeys(qsizetype pos, qsizetype count);
+    void      releaseChildren(std::vector<QHrsdContainer*>& orphans);
 
     static quint64 value64(const Element& element)
     {

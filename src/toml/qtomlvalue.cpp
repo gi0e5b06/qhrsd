@@ -4,8 +4,8 @@
 
 #include "qtomlvalue.h"
 
-#include "qtomlarray.h"
 #include "qhrsdcontainer_p.h"
+#include "qtomlarray.h"
 #include "qtomlobject.h"
 #include "qtomlparser_p.h"
 #include "qtomlwriter_p.h"
@@ -114,8 +114,41 @@ QTomlValue::QTomlValue(const QTomlObject& table) :
 {
 }
 
+// Characters of a date/time text (TOML also allows t, z and a space
+// separator): such a text can never inject TOML syntax.
+static bool isDateTimeText(QStringView text)
+{
+    if(text.isEmpty())
+        return false;
+    for(const QChar c: text)
+    {
+        const char16_t u = c.unicode();
+        if(!((u >= u'0' && u <= u'9') || u == u'-' || u == u':' || u == u'.'
+             || u == u'+' || u == u'T' || u == u't' || u == u'Z' || u == u'z'
+             || u == u' '))
+            return false;
+    }
+    return true;
+}
+
 QTomlValue QTomlValue::raw(Type type, const QString& canonicalText)
 {
+    // Only strings and date/times carry raw text; anything else, or a
+    // malformed date/time text, gives Undefined.
+    switch(type)
+    {
+        case String:
+            break;
+        case OffsetDateTime:
+        case LocalDateTime:
+        case LocalDate:
+        case LocalTime:
+            if(!isDateTimeText(canonicalText))
+                return QTomlValue();
+            break;
+        default:
+            return QTomlValue();
+    }
     QTomlValue       v(type);
     const QByteArray utf8 = canonicalText.toUtf8();
     v.d->setRawSlice(0, utf8.constData(), quint32(utf8.size()));
@@ -131,13 +164,15 @@ QString QTomlValue::rawText() const
 
 QTomlValue QTomlValue::fromOffsetDateTime(const QDateTime& dateTime)
 {
+    if(!dateTime.isValid())
+        return QTomlValue();
     QString text = dateTime.toString(u"yyyy-MM-ddTHH:mm:ss.zzz"_s);
     if(dateTime.timeSpec() == Qt::UTC)
         text += u'Z';
-    else if(dateTime.timeSpec() == Qt::OffsetFromUTC)
+    else
     {
-        // Numeric "+HH:mm"/"-HH:mm" (the zone abbreviation, e.g.
-        // "UTC+01:30", is not valid TOML).
+        // Numeric "+HH:mm"/"-HH:mm" for any other spec, named zones
+        // included (an abbreviation such as "UTC+01:30" is not TOML).
         const int total = dateTime.offsetFromUtc();
         const int abs   = qAbs(total);
         text += QStringLiteral("%1%2:%3")
@@ -150,17 +185,23 @@ QTomlValue QTomlValue::fromOffsetDateTime(const QDateTime& dateTime)
 
 QTomlValue QTomlValue::fromLocalDateTime(const QDateTime& dateTime)
 {
+    if(!dateTime.isValid())
+        return QTomlValue();
     return raw(LocalDateTime,
                dateTime.toString(u"yyyy-MM-ddTHH:mm:ss.zzz"_s));
 }
 
 QTomlValue QTomlValue::fromDate(const QDate& date)
 {
+    if(!date.isValid())
+        return QTomlValue();
     return raw(LocalDate, date.toString(u"yyyy-MM-dd"_s));
 }
 
 QTomlValue QTomlValue::fromTime(const QTime& time)
 {
+    if(!time.isValid())
+        return QTomlValue();
     return raw(LocalTime, time.toString(u"HH:mm:ss.zzz"_s));
 }
 
@@ -481,7 +522,21 @@ QTomlValue QTomlValue::fromVariant(const QVariant& variant)
     }
 }
 
-static bool equalsDateTimeText(const QString& a, const QString& b)
+// Fraction digits without their trailing zeros, and what follows them
+// (the offset, which must match exactly).
+static std::pair<QStringView, QStringView> splitFraction(QStringView text,
+                                                         qsizetype   dot)
+{
+    qsizetype end = dot + 1;
+    while(end < text.size() && text[end].isDigit())
+        ++end;
+    QStringView digits = text.sliced(dot + 1, end - dot - 1);
+    while(digits.endsWith(u'0'))
+        digits.chop(1);
+    return {digits, text.sliced(end)};
+}
+
+static bool equalsDateTimeText(QStringView a, QStringView b)
 {
     // Trailing zeroes in the fraction may differ between two equal instants
     const qsizetype dotA = a.indexOf(u'.');
@@ -490,9 +545,8 @@ static bool equalsDateTimeText(const QString& a, const QString& b)
         return false;
     if(dotA < 0)
         return a == b;
-    return a.left(dotA + 1) == b.left(dotB + 1)
-           && QStringView(a).sliced(dotA + 1).toDouble()
-                      == QStringView(b).sliced(dotB + 1).toDouble();
+    return a.first(dotA) == b.first(dotB)
+           && splitFraction(a, dotA) == splitFraction(b, dotB);
 }
 
 bool comparesEqual(const QTomlValue& lhs, const QTomlValue& rhs)
@@ -733,16 +787,7 @@ osange::toml::QTomlValue
         case osange::toml::QTomlValue::LocalDate:
         case osange::toml::QTomlValue::LocalTime:
         {
-            // Fresh container sharing this one's byteData (no byte copy);
-            // the side cache is not carried over.
-            auto* copy = new QHrsdContainer(*this);
-            copy->m_elements.clear();
-            copy->m_children.clear();
-            copy->invalidateStructuralCaches();
-            Element raw = e;
-            raw.flags   = 0;
-            copy->m_elements.push_back(raw);
-            result.d = copy;
+            result.d = sliceOf(e);
             return result;
         }
         case osange::toml::QTomlValue::Array:
@@ -807,7 +852,7 @@ qsizetype
 {
     const qsizetype pos = m_elements.size();
     m_elements.push_back(tomlElementForValue(value));
-    dropKeyIndex();
+    indexAppended(pos);
     ++QTomlParseStats::elements;
     return pos;
 }

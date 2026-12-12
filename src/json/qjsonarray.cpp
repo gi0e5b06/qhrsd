@@ -84,6 +84,8 @@ bool QJsonArray::isEmpty() const
 
 QJsonValue QJsonArray::at(qsizetype i) const
 {
+    if(i < 0 || i >= size())  // Undefined, like Qt
+        return QJsonValue(QJsonValue::Undefined);
     return d->jsonValueFromElement(i);
 }
 
@@ -167,7 +169,7 @@ QJsonValueRef QJsonArray::operator[](qsizetype i)
 {
     d.detach();
     Q_ASSERT(i >= 0 && i < d->size());
-    return QJsonValueRef(d.data(), i);
+    return QJsonValueRef(this, i);
 }
 
 QJsonArray QJsonArray::operator+(const QJsonValue& v) const

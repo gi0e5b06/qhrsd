@@ -12,6 +12,7 @@
 #include <QtCore/qvariant.h>
 
 #include <initializer_list>
+#include <memory>
 #include <utility>
 
 namespace osange
@@ -111,7 +112,7 @@ class Q_JSON_EXPORT QJsonObject
         }
         QJsonValueRef value() const
         {
-            return QJsonValueRef(m_object->d.data(), 2 * m_index + 1);
+            return QJsonValueRef(m_object, 2 * m_index + 1);
         }
         QJsonValueRef operator*() const
         {
@@ -364,21 +365,28 @@ class Q_JSON_EXPORT QJsonObject
     {
       public:
         explicit ConstKeyValueRange(const QJsonObject& object) :
-              m_object(object)
+              m_object(&object)
+        {
+        }
+        // Range over a temporary: it owns the object (as in Qt 6.10).
+        explicit ConstKeyValueRange(
+                std::shared_ptr<const QJsonObject> owner) :
+              m_owner(std::move(owner)), m_object(m_owner.get())
         {
         }
 
         const_iterator begin() const
         {
-            return m_object.begin();
+            return m_object->begin();
         }
         const_iterator end() const
         {
-            return m_object.end();
+            return m_object->end();
         }
 
       private:
-        const QJsonObject& m_object;
+        std::shared_ptr<const QJsonObject> m_owner;
+        const QJsonObject*                 m_object;
     };
 
     key_value_iterator keyValueBegin()
@@ -390,13 +398,24 @@ class Q_JSON_EXPORT QJsonObject
         return key_value_iterator(end());
     }
 
-    KeyValueRange asKeyValueRange()
+    KeyValueRange asKeyValueRange() &
     {
         return KeyValueRange(*this);
     }
-    ConstKeyValueRange asKeyValueRange() const
+    ConstKeyValueRange asKeyValueRange() const&
     {
         return ConstKeyValueRange(*this);
+    }
+    // A temporary is captured by the range: the loop never reads a
+    // destroyed object.
+    ConstKeyValueRange asKeyValueRange() &&
+    {
+        return ConstKeyValueRange(
+                std::make_shared<const QJsonObject>(std::move(*this)));
+    }
+    ConstKeyValueRange asKeyValueRange() const&&
+    {
+        return ConstKeyValueRange(std::make_shared<const QJsonObject>(*this));
     }
 
     iterator begin()

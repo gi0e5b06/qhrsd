@@ -321,6 +321,10 @@ class Parser
     }
 
   private:
+    // Nesting cap for values and for the parts of one key path: every
+    // later tree walk (writer, equality, conversions) stays shallow.
+    static constexpr qsizetype MaxDepth = 128;
+
     uchar peek(qsizetype ahead = 0) const
     {
         const qsizetype i = m_pos + ahead;
@@ -525,6 +529,8 @@ class Parser
                 break;
             ++m_pos;
             skipHSpaces();
+            if(parts.size() >= MaxDepth)
+                return fail(QTomlParseError::DeepNesting);
             if(!parseKeyPart(part))
                 return false;
             parts.append(part);
@@ -614,9 +620,6 @@ class Parser
             return fail(QTomlParseError::InvalidUnicodeScalar);
         if(cp > 0x10FFFF)
             return fail(QTomlParseError::InvalidUnicodeScalar);
-        if(digits == 2 && cp >= 0x80 && cp < 0xA0)
-            return fail(
-                    QTomlParseError::InvalidUnicodeScalar);  // C1 controls
         appendCodePointUtf8(out, cp);
         return true;
     }
@@ -673,7 +676,8 @@ class Parser
             {
                 if(!multiline)
                 {
-                    finishString(out, pure, owned, flushed, contentStart, 0);
+                    finishString(out, pure, owned, flushed, contentStart, 0,
+                                 quote);
                     ++m_pos;
                     return true;
                 }
@@ -685,7 +689,7 @@ class Parser
                 if(quotes >= 3)
                 {
                     finishString(out, pure, owned, flushed, contentStart,
-                                 quotes - 3);
+                                 quotes - 3, quote);
                     m_pos += quotes;
                     return true;
                 }
@@ -765,7 +769,8 @@ class Parser
                       const QByteArray& owned,
                       qsizetype         flushed,
                       qsizetype         contentStart,
-                      qsizetype         extraQuotes)
+                      qsizetype         extraQuotes,
+                      uchar             quote)
     {
         if(pure)
         {
@@ -776,8 +781,7 @@ class Parser
         }
         QByteArray bytes = owned;
         bytes.append(m_data + flushed, m_pos - flushed);
-        for(qsizetype i = 0; i < extraQuotes; ++i)
-            bytes += '"';
+        bytes.append(extraQuotes, char(quote));  // the string's own quote
         out.bytes = std::move(bytes);
     }
 
@@ -883,19 +887,31 @@ class Parser
         }
         if(!checkUnderscores(raw, isRadixDigit))
             return fail(QTomlParseError::InvalidNumber);
-        char      buffer[32];
-        qsizetype n = 0;
+        // Leading zeros are allowed after the prefix and carry no value;
+        // the significant digits fit 64 bits (63 binary digits at most).
+        char      buffer[72];
+        qsizetype n      = 0;
+        bool      digits = false;
         for(qsizetype i = 2; i < raw.size(); ++i)
         {
             if(raw[i] == '_')
                 continue;
-            if(n >= qsizetype(sizeof(buffer)) - 1
-               || !isRadixDigit(uchar(raw[i])))
+            if(!isRadixDigit(uchar(raw[i])))
                 return fail(QTomlParseError::InvalidNumber);
+            digits = true;
+            if(n == 0 && raw[i] == '0')
+                continue;
+            if(n >= qsizetype(sizeof(buffer)) - 1)
+                return fail(QTomlParseError::InvalidNumber);  // overflows
             buffer[n++] = raw[i];
         }
-        if(n == 0)
+        if(!digits)
             return fail(QTomlParseError::InvalidNumber);
+        if(n == 0)
+        {
+            out = 0;
+            return true;
+        }
         qint64     value  = 0;
         const auto result = std::from_chars(buffer, buffer + n, value, radix);
         if(result.ec != std::errc() || result.ptr != buffer + n)
@@ -1358,7 +1374,7 @@ class Parser
 
     bool parseValue(ParsedValue& out, qsizetype depth)
     {
-        if(depth > 128)
+        if(depth > MaxDepth)
             return fail(QTomlParseError::DeepNesting);
         const uchar c = peek();
         if(c == '"' || c == '\'')
@@ -1489,6 +1505,7 @@ class Parser
                            bool                  requireLineEnd,
                            qsizetype             depth)
     {
+        const qsizetype          keyStart = m_pos;
         QList<const QByteArray*> parts;
         if(!parseKeyPath(parts))
             return false;
@@ -1508,7 +1525,13 @@ class Parser
             if(m_failed)
                 return false;
         }
-        return assignPath(table, parts, value);
+        if(!assignPath(table, parts, value))
+        {
+            // A redefinition points at its key, not past the line end.
+            m_errorOffset = int(keyStart);
+            return false;
+        }
+        return true;
     }
 
     bool assignPath(hrsd::QHrsdContainer*           table,
@@ -1641,6 +1664,7 @@ class Parser
 
     bool parseTableHeader(hrsd::QHrsdContainer** current)
     {
+        const qsizetype headerStart = m_pos;
         ++m_pos;  // consume '['
         bool isArray = false;
         if(peek() == '[')
@@ -1664,7 +1688,10 @@ class Parser
         }
         hrsd::QHrsdContainer* node = navigateHeader(parts, isArray);
         if(!node)
+        {
+            m_errorOffset = int(headerStart);  // the offending header
             return false;
+        }
         *current = node;
         expectLineEnd();
         return !m_failed;

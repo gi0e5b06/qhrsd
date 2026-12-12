@@ -21,7 +21,23 @@ namespace hrsd = osange::hrsd;
 
 QJsonValue::QJsonValue(Type type) : t(type)
 {
-    Q_ASSERT(type == Null || type == Undefined);
+    // Like Qt: every type gets its empty value (false, 0, "", [], {}).
+    switch(type)
+    {
+        case String:
+        {
+            auto* container = new hrsd::QHrsdContainer;
+            container->appendRaw(String, "", 0);
+            d = container;
+            break;
+        }
+        case Array:
+        case Object:
+            d = new hrsd::QHrsdContainer;
+            break;
+        default:  // Null, Undefined and the scalars: no container
+            break;
+    }
 }
 
 QJsonValue::QJsonValue(bool b) : t(Bool)
@@ -321,6 +337,10 @@ QJsonValue QJsonValue::fromVariant(const QVariant& variant)
 
 // ---- deep equality ----------------------------------------------------
 
+static bool containerEquals(const hrsd::QHrsdContainer& ca,
+                            const hrsd::QHrsdContainer& cb,
+                            bool                        object);
+
 static bool elementEquals(const hrsd::QHrsdContainer&          a,
                           const hrsd::QHrsdContainer::Element& ea,
                           const hrsd::QHrsdContainer&          b,
@@ -353,23 +373,46 @@ static bool elementEquals(const hrsd::QHrsdContainer&          a,
             return a.rawView(ea) == b.rawView(eb);
         case QJsonValue::Array:
         case QJsonValue::Object:
-        {
-            const hrsd::QHrsdContainer* ca = a.childAt(ea);
-            const hrsd::QHrsdContainer* cb = b.childAt(eb);
-            if(ca->size() != cb->size())
-                return false;
-            for(qsizetype i = 0; i < ca->size(); ++i)
-            {
-                if(!elementEquals(*ca, ca->elementAt(i), *cb,
-                                  cb->elementAt(i)))
-                    return false;
-            }
-            return true;
-        }
+            return containerEquals(*a.childAt(ea), *b.childAt(eb),
+                                   ta == QJsonValue::Object);
     }
     Q_ASSERT(false);
     return false;
 }
+
+// Objects compare as maps (key order is irrelevant, as in Qt); arrays
+// compare position by position.
+static bool containerEquals(const hrsd::QHrsdContainer& ca,
+                            const hrsd::QHrsdContainer& cb,
+                            bool                        object)
+{
+    const qsizetype size = ca.size();
+    if(size != cb.size())
+        return false;
+    if(!object)
+    {
+        for(qsizetype i = 0; i < size; ++i)
+        {
+            if(!elementEquals(ca, ca.elementAt(i), cb, cb.elementAt(i)))
+                return false;
+        }
+        return true;
+    }
+    for(qsizetype i = 0; i < size; i += 2)
+    {
+        const QByteArrayView key = ca.rawView(ca.elementAt(i));
+        // Same key order first (the common case), lookup otherwise.
+        const qsizetype pos = cb.rawView(cb.elementAt(i)) == key
+                                      ? i
+                                      : cb.findKeyBytes(key);
+        if(pos < 0
+           || !elementEquals(ca, ca.elementAt(i + 1), cb,
+                             cb.elementAt(pos + 1)))
+            return false;
+    }
+    return true;
+}
+
 bool valueEquals(const QJsonValue& lhs, const QJsonValue& rhs)
 {
     if(lhs.t != rhs.t)
@@ -407,17 +450,8 @@ bool valueEquals(const QJsonValue& lhs, const QJsonValue& rhs)
                 return false;
             if(!lhs.d)
                 return true;
-            const hrsd::QHrsdContainer* ca = lhs.d.constData();
-            const hrsd::QHrsdContainer* cb = rhs.d.constData();
-            if(ca->size() != cb->size())
-                return false;
-            for(qsizetype i = 0; i < ca->size(); ++i)
-            {
-                if(!elementEquals(*ca, ca->elementAt(i), *cb,
-                                  cb->elementAt(i)))
-                    return false;
-            }
-            return true;
+            return containerEquals(*lhs.d, *rhs.d,
+                                   lhs.t == QJsonValue::Object);
         }
     }
     Q_ASSERT(false);
@@ -426,15 +460,44 @@ bool valueEquals(const QJsonValue& lhs, const QJsonValue& rhs)
 
 // ---- QJsonValueRef -----------------------------------------------------
 
+const hrsd::QHrsdContainer* QJsonValueRef::readContainer() const
+{
+    if(m_object != nullptr)
+        return m_object->d.constData();
+    if(m_array != nullptr)
+        return m_array->d.constData();
+    return m_container;
+}
+
+hrsd::QHrsdContainer* QJsonValueRef::writableContainer() const
+{
+    if(m_object != nullptr)
+    {
+        m_object->d.detach();
+        return m_object->d.data();
+    }
+    if(m_array != nullptr)
+    {
+        m_array->d.detach();
+        return m_array->d.data();
+    }
+    return m_container;
+}
+
 QJsonValueRef::operator QJsonValue() const
 {
-    return m_container->jsonValueFromElement(m_index);
+    const hrsd::QHrsdContainer* container = readContainer();
+    if(container == nullptr || m_index < 0 || m_index >= container->size())
+        return QJsonValue(QJsonValue::Undefined);
+    return container->jsonValueFromElement(m_index);
 }
 
 QJsonValueRef& QJsonValueRef::operator=(const QJsonValue& value)
 {
-    m_container->setElementAt(m_index,
-                              m_container->jsonElementForValue(value));
+    hrsd::QHrsdContainer* container = writableContainer();
+    if(container != nullptr && m_index >= 0 && m_index < container->size())
+        container->setElementAt(m_index,
+                                container->jsonElementForValue(value));
     return *this;
 }
 
@@ -483,15 +546,20 @@ QJsonObject QJsonValueRef::toObject(const QJsonObject& defaultValue) const
     return QJsonValue(*this).toObject(defaultValue);
 }
 
+// Nested access detaches the nested container one level down first: it
+// may still be shared with copies of the enclosing document. A slot of
+// the wrong type gives an inert ref (reads Undefined, ignores writes).
 QJsonValueRef QJsonValueRef::operator[](QStringView key)
 {
-    const QJsonValue current = *this;
-    Q_ASSERT(current.isObject());
-    auto* child   = const_cast<hrsd::QHrsdContainer*>(current.d.constData());
-    qsizetype pos = child->findKey(key);
+    hrsd::QHrsdContainer* parent = writableContainer();
+    if(parent == nullptr || m_index < 0 || m_index >= parent->size()
+       || parent->elementAt(m_index).type() != QJsonValue::Object)
+        return QJsonValueRef(static_cast<hrsd::QHrsdContainer*>(nullptr), 0);
+    hrsd::QHrsdContainer* child = parent->writableChildAt(m_index);
+    qsizetype             pos   = child->findKey(key);
     if(pos < 0)
     {
-        child->appendRaw(QJsonValue::String, key.toString().toUtf8());
+        child->appendRaw(QJsonValue::String, key.toUtf8());
         pos = child->jsonAppendValue(QJsonValue(QJsonValue::Null));
         return QJsonValueRef(child, pos);
     }
@@ -500,11 +568,11 @@ QJsonValueRef QJsonValueRef::operator[](QStringView key)
 
 QJsonValueRef QJsonValueRef::operator[](qsizetype i)
 {
-    const QJsonValue current = *this;
-    Q_ASSERT(current.isArray());
-    auto* child = const_cast<hrsd::QHrsdContainer*>(current.d.constData());
-    Q_ASSERT(i >= 0 && i < child->size());
-    return QJsonValueRef(child, i);
+    hrsd::QHrsdContainer* parent = writableContainer();
+    if(parent == nullptr || m_index < 0 || m_index >= parent->size()
+       || parent->elementAt(m_index).type() != QJsonValue::Array)
+        return QJsonValueRef(static_cast<hrsd::QHrsdContainer*>(nullptr), 0);
+    return QJsonValueRef(parent->writableChildAt(m_index), i);
 }
 
 // ---- JSON bridges of the common container ------------------------------
@@ -539,16 +607,7 @@ osange::json::QJsonValue
         }
         case osange::json::QJsonValue::String:
         {
-            // Fresh container sharing this one's byteData (no byte
-            // copy); the raw slice stays valid.
-            auto* copy = new QHrsdContainer(*this);
-            copy->m_elements.clear();
-            copy->m_children.clear();
-            copy->dropKeyIndex();
-            Element raw = e;
-            raw.flags   = 0;
-            copy->m_elements.push_back(raw);
-            result.d = copy;
+            result.d = sliceOf(e);
             return result;
         }
         case osange::json::QJsonValue::Array:
@@ -606,7 +665,7 @@ qsizetype
 {
     const qsizetype pos = m_elements.size();
     m_elements.push_back(jsonElementForValue(value));
-    dropKeyIndex();
+    indexAppended(pos);
     return pos;
 }
 

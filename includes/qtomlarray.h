@@ -39,6 +39,8 @@ class Q_TOML_EXPORT QTomlArray
         using iterator_category = std::random_access_iterator_tag;
         using difference_type   = qsizetype;
         using value_type        = QTomlValueRef;
+        using reference         = QTomlValueRef;
+        using pointer           = QTomlValueRef*;
 
         iterator() = default;
         QTomlValueRef  operator*() const;
@@ -58,6 +60,22 @@ class Q_TOML_EXPORT QTomlArray
         bool      operator==(const iterator& other) const;
         bool      operator!=(const iterator& other) const;
         bool      operator<(const iterator& other) const;
+        bool      operator>(const iterator& other) const
+        {
+            return other < *this;
+        }
+        bool operator<=(const iterator& other) const
+        {
+            return !(other < *this);
+        }
+        bool operator>=(const iterator& other) const
+        {
+            return !(*this < other);
+        }
+        friend iterator operator+(qsizetype j, const iterator& it)
+        {
+            return it + j;
+        }
 
       private:
         friend class QTomlArray;  // erase() needs the members
@@ -73,10 +91,14 @@ class Q_TOML_EXPORT QTomlArray
         using iterator_category = std::random_access_iterator_tag;
         using difference_type   = qsizetype;
         using value_type        = QTomlValue;
+        // By value: a reference into the iterator would dangle (copies
+        // made by std::reverse_iterator, for instance).
+        using reference = QTomlValue;
+        using pointer   = const QTomlValue*;
 
         const_iterator() = default;
         const_iterator(const iterator& it);
-        const QTomlValue& operator*() const;
+        QTomlValue        operator*() const;
         const QTomlValue* operator->() const;
         QTomlValue        operator[](qsizetype j) const;
         const_iterator&   operator++();
@@ -91,6 +113,22 @@ class Q_TOML_EXPORT QTomlArray
         bool              operator==(const const_iterator& other) const;
         bool              operator!=(const const_iterator& other) const;
         bool              operator<(const const_iterator& other) const;
+        bool              operator>(const const_iterator& other) const
+        {
+            return other < *this;
+        }
+        bool operator<=(const const_iterator& other) const
+        {
+            return !(other < *this);
+        }
+        bool operator>=(const const_iterator& other) const
+        {
+            return !(*this < other);
+        }
+        friend const_iterator operator+(qsizetype j, const const_iterator& it)
+        {
+            return it + j;
+        }
 
       private:
         friend class QTomlArray;  // erase()/ctors need the members

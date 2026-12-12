@@ -136,11 +136,16 @@ void formatArrayUtf8(const hrsd::QHrsdContainer& array,
 {
     *out += '[';
     const qsizetype count = array.size();
+    bool            first = true;
     for(qsizetype i = 0; i < count; ++i)
     {
-        if(i != 0)
+        const hrsd::QHrsdContainer::Element& element = array.elementAt(i);
+        if(element.type() == QTomlValue::Undefined)  // absent, as in Qt
+            continue;
+        if(!first)
             *out += ", ";
-        formatElementUtf8(array, array.elementAt(i), out, sortKeys);
+        first = false;
+        formatElementUtf8(array, element, out, sortKeys);
     }
     *out += ']';
 }
@@ -175,19 +180,31 @@ void formatInlineTableUtf8(const hrsd::QHrsdContainer& table,
                   [&table](qsizetype a, qsizetype b)
                   { return tomlKeyLess(table, a, b); });
     }
+    const qsizetype mark  = out->size();
+    bool            first = true;
     *out += "{ ";
     for(qsizetype i = 0; i < count; ++i)
     {
-        if(i != 0)
-            *out += ", ";
         const qsizetype index = order.empty() ? i : order[size_t(i)];
+        const hrsd::QHrsdContainer::Element& value
+                = table.elementAt(2 * index + 1);
+        if(value.type() == QTomlValue::Undefined)  // absent, as in Qt
+            continue;
+        if(!first)
+            *out += ", ";
+        first = false;
         // Nested tables go inline; a header form is not possible inside
         // braces
         const QByteArrayView key = table.rawView(table.elementAt(2 * index));
         formatKeyUtf8(key.data(), key.size(), out);
         *out += " = ";
-        formatElementUtf8(table, table.elementAt(2 * index + 1), out,
-                          sortKeys);
+        formatElementUtf8(table, value, out, sortKeys);
+    }
+    if(first)  // only absent members
+    {
+        out->truncate(mark);
+        *out += "{}";
+        return;
     }
     *out += " }";
 }
@@ -204,34 +221,23 @@ void formatNumberUtf8(double value, QByteArray* out)
         *out += value < 0 ? "-inf" : "inf";
         return;
     }
-    // Scientific band (like QString::number(value, 'g', 15) switching to
-    // an exponent): shortest round-trip via std::to_chars. to_chars may
-    // still pick the fixed form (it is shorter for 9223372036854775808,
-    // say) — a TOML float must keep a fractional or exponent part, so a
-    // bare-integer output gets ".0" (otherwise the value would re-parse
-    // as an Integer).
+    // Shortest round-trip via std::to_chars: general form below 1e-4 and
+    // from 1e15 (it may still pick fixed digits), fixed form in between.
+    // A TOML float keeps a fractional or exponent part (else it re-parses
+    // as an Integer); -0.0 keeps its sign.
     const double absolute = std::fabs(value);
-    if(absolute != 0.0 && (absolute < 1e-4 || absolute >= 1e15))
-    {
-        char buffer[40];
-        auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
-        QByteArray text(buffer, result.ptr - buffer);
-        if(!text.contains('.') && !text.contains('e') && !text.contains('E'))
-            text += ".0";
-        *out += text;
-        return;
-    }
-    // Decimal band: shortest 15-digit representation that round-trips,
-    // falling back to 17 digits (always exact) — a float must serialize
-    // with a fractional or exponent part.
-    QString      text = QString::number(value, 'g', 15);
-    bool         ok   = false;
-    const double back = text.toDouble(&ok);
-    if(!ok || back != value)
-        text = QString::number(value, 'g', 17);
-    if(!text.contains(u'.') && !text.contains(u'e') && !text.contains(u'E'))
-        text += u".0";
-    *out += text.toUtf8();
+    const bool   scientific
+            = absolute != 0.0 && (absolute < 1e-4 || absolute >= 1e15);
+    char       buffer[64];
+    const auto result
+            = scientific
+                      ? std::to_chars(buffer, buffer + sizeof(buffer), value)
+                      : std::to_chars(buffer, buffer + sizeof(buffer), value,
+                                      std::chars_format::fixed);
+    const QByteArrayView text(buffer, result.ptr - buffer);
+    out->append(text);
+    if(!text.contains('.') && !text.contains('e') && !text.contains('E'))
+        out->append(".0");
 }
 
 void formatElementUtf8(const hrsd::QHrsdContainer&          container,
@@ -343,6 +349,7 @@ void writeTable(const hrsd::QHrsdContainer& table,
         const hrsd::QHrsdContainer::Element value
                 = table.elementAt(2 * index + 1);
         if(value.type() == QTomlValue::Object
+           || value.type() == QTomlValue::Undefined  // absent, as in Qt
            || isArrayOfTables(table, value))
             continue;
         const QByteArrayView key = table.rawView(table.elementAt(2 * index));
@@ -356,17 +363,20 @@ void writeTable(const hrsd::QHrsdContainer& table,
     {
         const hrsd::QHrsdContainer::Element value
                 = table.elementAt(2 * i + 1);
+        const bool arrayOfTables = isArrayOfTables(table, value);
+        if(value.type() != QTomlValue::Object && !arrayOfTables)
+            continue;  // scalars: written above, no path to build
         QList<QByteArray>    subPath = path;
         const QByteArrayView key     = table.rawView(table.elementAt(2 * i));
         subPath.append(QByteArray(key.data(), key.size()));
-        if(value.type() == QTomlValue::Object)
+        if(!arrayOfTables)
         {
             *out += '[';
             formatKeyPathUtf8(subPath, out);
             *out += "]\n";
             writeTable(*table.childAt(value), subPath, out, sortKeys);
         }
-        else if(isArrayOfTables(table, value))
+        else
         {
             const hrsd::QHrsdContainer* array    = table.childAt(value);
             const qsizetype             elements = array->size();

@@ -167,15 +167,16 @@ QTomlValueRef QTomlObject::iterator::value() const
     return QTomlValueRef(m_object, 2 * m_member + 1);
 }
 
+// A fresh ref, never an assignment through m_ref: QTomlValueRef's
+// operator= writes the value into the container.
 QTomlValueRef QTomlObject::iterator::operator*() const
 {
-    m_ref = value();
-    return m_ref;
+    return value();
 }
 
 QTomlValueRef* QTomlObject::iterator::operator->() const
 {
-    operator*();
+    m_ref.rebind(value());
     return &m_ref;
 }
 
@@ -239,15 +240,15 @@ QTomlValue QTomlObject::const_iterator::value() const
     return m_object->container()->tomlValueFromElement(2 * m_member + 1);
 }
 
-const QTomlValue& QTomlObject::const_iterator::operator*() const
+QTomlValue QTomlObject::const_iterator::operator*() const
 {
-    m_value = value();
-    return m_value;
+    return value();
 }
 
 const QTomlValue* QTomlObject::const_iterator::operator->() const
 {
-    return &operator*();
+    m_value = value();  // valid until the next operator->
+    return &m_value;
 }
 
 QTomlObject::const_iterator& QTomlObject::const_iterator::operator++()
@@ -494,14 +495,29 @@ QTomlObject::const_key_value_iterator QTomlObject::constKeyValueEnd() const
     return keyValueEnd();
 }
 
-QTomlObject::KeyValueRange QTomlObject::asKeyValueRange()
+QTomlObject::KeyValueRange QTomlObject::asKeyValueRange() &
 {
     return KeyValueRange(this, size());
 }
 
-QTomlObject::ConstKeyValueRange QTomlObject::asKeyValueRange() const
+QTomlObject::ConstKeyValueRange QTomlObject::asKeyValueRange() const&
 {
     return ConstKeyValueRange(this, size());
+}
+
+// A temporary is captured by the range: the loop never reads a
+// destroyed object.
+QTomlObject::ConstKeyValueRange QTomlObject::asKeyValueRange() &&
+{
+    const qsizetype count = size();
+    return ConstKeyValueRange(
+            std::make_shared<const QTomlObject>(std::move(*this)), count);
+}
+
+QTomlObject::ConstKeyValueRange QTomlObject::asKeyValueRange() const&&
+{
+    return ConstKeyValueRange(std::make_shared<const QTomlObject>(*this),
+                              size());
 }
 
 // ---- variant -----------------------------------------------------------

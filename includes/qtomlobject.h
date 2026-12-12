@@ -16,6 +16,7 @@
 #include <QtCore/qvariant.h>
 
 #include <iterator>
+#include <memory>
 
 namespace osange
 {
@@ -71,12 +72,13 @@ class Q_TOML_EXPORT QTomlObject
       public:
         using difference_type = qsizetype;
         using value_type      = QTomlValue;
+        using reference       = QTomlValue;  // by value: no dangling cache
 
         const_iterator() = default;
         const_iterator(const iterator& it);
         QString           key() const;
         QTomlValue        value() const;
-        const QTomlValue& operator*() const;
+        QTomlValue        operator*() const;
         const QTomlValue* operator->() const;
         const_iterator&   operator++();
         const_iterator    operator++(int);
@@ -180,6 +182,13 @@ class Q_TOML_EXPORT QTomlObject
               m_object(object), m_count(count)
         {
         }
+        // Range over a temporary: it owns the object (as in Qt 6.10).
+        explicit ConstKeyValueRange(std::shared_ptr<const QTomlObject> owner,
+                                    qsizetype count) :
+              m_owner(std::move(owner)), m_object(m_owner.get()),
+              m_count(count)
+        {
+        }
         const_key_value_iterator begin() const
         {
             return const_key_value_iterator{m_object, 0};
@@ -190,8 +199,9 @@ class Q_TOML_EXPORT QTomlObject
         }
 
       private:
-        const QTomlObject* m_object;
-        qsizetype          m_count;
+        std::shared_ptr<const QTomlObject> m_owner;
+        const QTomlObject*                 m_object;
+        qsizetype                          m_count;
     };
 
     QTomlObject();
@@ -261,8 +271,10 @@ class Q_TOML_EXPORT QTomlObject
     const_key_value_iterator keyValueEnd() const;
     const_key_value_iterator constKeyValueBegin() const;
     const_key_value_iterator constKeyValueEnd() const;
-    KeyValueRange            asKeyValueRange();
-    ConstKeyValueRange       asKeyValueRange() const;
+    KeyValueRange            asKeyValueRange() &;
+    ConstKeyValueRange       asKeyValueRange() const&;
+    ConstKeyValueRange       asKeyValueRange() &&;
+    ConstKeyValueRange       asKeyValueRange() const&&;
 
     // Values converted to a QVariant (QVariantMap, sorted keys).
     QVariant toVariant() const;
